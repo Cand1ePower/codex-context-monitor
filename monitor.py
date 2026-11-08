@@ -17,6 +17,7 @@ from active_chat import ActiveChat, read_owner
 from billing import BillingLedger
 
 SPEED_MAX_AGE_MS = 5000
+CLIENT_ACTIVITY_MAX_AGE_MS = 120_000
 
 def stamp_ms(value):
     try:
@@ -45,7 +46,7 @@ def valid_usage(value):
 
 
 class UsageReader:
-    def __init__(self, path, model=None):
+    def __init__(self, path, model=None, *, tail_bytes=None):
         self.path = Path(path)
         self.offset = 0
         self.partial = b""
@@ -67,6 +68,8 @@ class UsageReader:
         self.billing = BillingLedger()
         self.history_complete = False
         self.file_size = 0
+        self.tail_bytes = tail_bytes
+        self.last_event_ms = None
 
     def reset_usage(self):
         self.usage = None
@@ -91,6 +94,8 @@ class UsageReader:
             return
         ts = stamp_ms(event.get("timestamp"))
         subkind = payload.get("type")
+        if ts is not None:
+            self.last_event_ms = max(self.last_event_ms or ts, ts)
         if kind == "session_meta":
             self.set_window(payload.get("context_window"))
         elif kind == "turn_context":
@@ -117,6 +122,10 @@ class UsageReader:
                 return
             if str(item.get("type", "")).lower() not in ("reasoning", "agentmessage"):
                 return
+            if self.tail_bytes is not None and self.running is None:
+                # The start marker may precede the bounded initial tail. A
+                # generation item is activity; a terminal item above wins.
+                self.running = True
             begin = payload.get("started_at_ms")
             end = payload.get("completed_at_ms")
             # Tool execution intervals are deliberately excluded. Records from
@@ -126,21 +135,24 @@ class UsageReader:
                 self.pending_start = min(self.pending_start, begin) if self.pending_start is not None else begin
         elif kind == "token_usage_record":
             usage = valid_usage(payload.get("usage"))
-            if usage is not None:
+            if usage is not None and self.tail_bytes is None:
                 self.billing.add(payload, usage, event.get('timestamp'))
-            else:
+            elif usage is None:
                 self.billing.invalid_records += 1
             response_id = payload.get("response_id")
             if usage is None or ts is None or (response_id and response_id == self.last_response_id):
                 return
-            self.speed = None
-            self.speed_duration_ms = None
+            if self.tail_bytes is None:
+                self.speed = None
+                self.speed_duration_ms = None
             if self.pending_start is not None:
                 elapsed = ts - self.pending_start
                 if 100 <= elapsed <= 3_600_000 and usage["output_tokens"] > 0:
                     self.speed = usage["output_tokens"] * 1000 / elapsed
                     self.speed_duration_ms = elapsed
-            self.speed_ms = ts if self.speed is not None else None
+                    self.speed_ms = ts
+            if self.speed is None:
+                self.speed_ms = None
             self.pending_start = None
             self.last_response_id = response_id
             self.last_record_ms = ts
@@ -151,10 +163,12 @@ class UsageReader:
             self.set_window(info.get("model_context_window"))
             usage = valid_usage(info.get("last_token_usage"))
             if usage is not None and ts is not None:
-                self.billing.add(info, usage, event.get('timestamp'), canonical=False)
+                if self.tail_bytes is None:
+                    self.billing.add(info, usage, event.get('timestamp'), canonical=False)
                 # token_count is often a delayed duplicate of token_usage_record.
                 if usage != self.usage:
-                    self.speed = self.speed_ms = self.speed_duration_ms = None
+                    if self.tail_bytes is None:
+                        self.speed = self.speed_ms = self.speed_duration_ms = None
                     self.usage, self.usage_ms = usage, ts
                 elif self.usage_ms is None:
                     self.usage_ms = ts
@@ -165,17 +179,21 @@ class UsageReader:
             stat = self.path.stat()
             identity = (stat.st_dev, stat.st_ino)
             if self.started and (stat.st_size < self.offset or identity != self.identity):
-                self.__init__(self.path, self.model)
+                self.__init__(self.path, self.model, tail_bytes=self.tail_bytes)
             self.identity = identity
             self.file_size = stat.st_size
             with self.path.open("rb") as f:
                 if not self.started:
                     # Price totals require the whole transcript. Read bounded
                     # chunks, retain numeric metadata only, then tail increments.
-                    self.offset = 0
+                    self.offset = max(0, stat.st_size-self.tail_bytes) if self.tail_bytes else 0
                     self.started = True
+                    if self.offset:
+                        f.seek(self.offset)
+                        f.readline()  # Skip the first incomplete JSONL record.
+                        self.offset = f.tell()
                 f.seek(self.offset)
-                data = f.read(32 * 1024 * 1024)
+                data = f.read(self.tail_bytes or 32 * 1024 * 1024)
                 self.offset = f.tell()
             lines = (self.partial + data).split(b"\n")
             self.partial = lines.pop()
@@ -217,6 +235,72 @@ class UsageReader:
             "history_complete": self.history_complete,
             "history_progress": min(1, self.offset/self.file_size) if self.file_size else 1,
         }
+
+
+class ClientSpeed:
+    """Sum recent generation estimates for this desktop process's live turns.
+
+    Uses numeric lifecycle/usage records only. Each file is tailed once, never
+    priced or accumulated into the selected chat's ledger. Idle clients are
+    excluded even when they share CODEX_HOME with this desktop application.
+    """
+    def __init__(self, home):
+        self.home = Path(home)
+        self.pid = None
+        self.readers = {}
+        self.paths = {}
+        self.next_catalog = 0
+        self.catalog_ok = False
+        self.members = set()
+
+    def poll(self, follower, now_ms=None):
+        now_ms = time.time()*1000 if now_ms is None else now_ms
+        if follower.pid != self.pid:
+            self.pid = follower.pid
+            self.readers.clear(); self.paths.clear(); self.members.clear(); self.next_catalog = 0
+            self.catalog_ok = False
+        members = follower.client_threads
+        now = time.monotonic()
+        if self.pid and (now >= self.next_catalog or set(members) != self.members):
+            try:
+                paths = {}
+                ids = list(members)
+                with closing(sqlite3.connect((self.home/'state_5.sqlite').as_uri()+'?mode=ro', uri=True, timeout=0.2)) as con:
+                    for i in range(0,len(ids),500):
+                        batch = ids[i:i+500]
+                        for tid, path in con.execute('SELECT id,rollout_path FROM threads WHERE id IN ('+','.join('?' for _ in batch)+')', batch):
+                            if path and str(path).endswith('.jsonl'):
+                                paths[tid] = path
+                self.paths = paths
+                self.members = set(members)
+                self.catalog_ok = True
+            except (sqlite3.Error, OSError):
+                self.catalog_ok = False
+            self.next_catalog = now+2
+        rates = []
+        running = 0
+        for tid in list(self.readers):
+            if tid not in self.paths:
+                del self.readers[tid]
+        if self.pid and self.catalog_ok:
+            for tid, path in self.paths.items():
+                reader = self.readers.get(tid)
+                if reader is None or reader.path != Path(path):
+                    reader = self.readers[tid] = UsageReader(path, tail_bytes=2*1024*1024)
+                reader.poll()
+                joined = stamp_ms(members.get(tid))
+                fresh = (reader.last_event_ms is not None and joined is not None
+                         and reader.last_event_ms >= joined
+                         and 0 <= now_ms-reader.last_event_ms <= CLIENT_ACTIVITY_MAX_AGE_MS)
+                if reader.error or not reader.history_complete or reader.running is not True or not fresh:
+                    continue
+                running += 1
+                if (reader.speed is not None and reader.speed > 0 and reader.speed_ms is not None
+                        and reader.speed_ms >= joined):
+                    rates.append(reader.speed)
+        return {'speed_tps':sum(rates) if rates else None,
+                'running_count':running, 'sampled_count':len(rates),
+                'kind':'client_recent_response_sum' if rates else 'unavailable'}
 
 
 def read_selection(path, fallback):
@@ -277,6 +361,7 @@ def run(args):
     meta = None
     readers = OrderedDict()
     follower = ActiveChat()
+    client_speed = ClientSpeed(home)
     next_meta = 0
     while parent_alive(args.parent_pid):
         # Fixed thread IDs are allowed only for explicit one-shot diagnostics.
@@ -320,6 +405,7 @@ def run(args):
             "catalog_error": catalog_error,
             "binding": "automatic",
             "active_window":active,
+            "client_speed":client_speed.poll(follower),
         })
         atomic_json(runtime / "state.json", state)
         if args.once:

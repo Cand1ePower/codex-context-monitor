@@ -1,6 +1,6 @@
 """Read the current Codex window route from its existing desktop logs.
 
-Only window IDs, route IDs and timestamps are retained. New/unsupported pages
+Only process/session/window IDs, routes and timestamps are retained. New/unsupported pages
 clear the selection. Never select the most recently *active backend* thread.
 """
 import datetime as dt
@@ -13,6 +13,7 @@ import time
 ROUTE = re.compile(r'ownerRoutePath=(\S+) windowId=(\d+)')
 FOCUS = re.compile(r'rendererWindowAppearance=primary rendererWindowFocused=true rendererWindowId=(\d+)')
 LOCAL = re.compile(r'^/local/([a-f0-9-]{36})(?:[/?#]|$)')
+CLIENT_THREAD = re.compile(r'conversationId=([a-f0-9-]{36})(?:\s|$)')
 
 
 class ActiveChat:
@@ -24,9 +25,18 @@ class ActiveChat:
         self.focused = None
         self.focus_time = ''
         self.next_scan = 0
+        self.client_threads = {}
 
     def consume(self, line):
         timestamp = line[:24]
+        # Only sessions actually opened/started by this desktop process belong
+        # in its aggregate. Other CLI/IDE clients can share the same database.
+        if ('response_routed ' in line and 'errorCode=null' in line
+                and re.search(r'method=(?:thread/start|thread/resume|turn/start)(?:\s|$)', line)):
+            match = CLIENT_THREAD.search(line)
+            if match:
+                tid = match.group(1)
+                self.client_threads[tid] = min(timestamp, self.client_threads.get(tid, timestamp))
         if 'IAB_LIFECYCLE received browser sidebar owner sync ' in line:
             match = ROUTE.search(line)
             if match:
@@ -50,6 +60,7 @@ class ActiveChat:
         if pid != self.pid:
             self.pid = pid
             self.files.clear(); self.routes.clear(); self.focused = None; self.focus_time = ''; self.next_scan = 0
+            self.client_threads.clear()
         if not pid:
             return self.selection()
         now = time.monotonic()
@@ -64,10 +75,17 @@ class ActiveChat:
                     candidates.append((stat.st_mtime, path, stat.st_size))
             except OSError:
                 pass
-            candidates = sorted(candidates, key=lambda item:item[0])[-4:]
+            candidates = sorted(candidates, key=lambda item:item[0])
+            if candidates:
+                # A Windows PID can be reused. Retain all rotations belonging
+                # to the newest desktop instance, rather than older clients
+                # with that PID or only the last few busy-client log files.
+                marker = f'-{pid}-t0-'
+                instance = candidates[-1][1].name.split(marker, 1)[0]
+                candidates = [item for item in candidates if item[1].name.split(marker, 1)[0] == instance]
             for _, path, size in candidates:
                 if path not in self.files:
-                    self.files[path] = {'offset':max(0,size-8*1024*1024), 'partial':b'', 'new':True}
+                    self.files[path] = {'offset':0, 'partial':b'', 'new':True}
             paths = {item[1] for item in candidates}
             self.files = {p:v for p,v in self.files.items() if p in paths}
             self.next_scan = now + 2
@@ -84,7 +102,8 @@ class ActiveChat:
                     state['offset'] = stream.tell()
                 lines = (state['partial']+data).split(b'\n');state['partial'] = lines.pop()
                 for line in lines:
-                    if b'ownerRoutePath=' in line or b'rendererWindowFocused=true' in line:
+                    if (b'ownerRoutePath=' in line or b'rendererWindowFocused=true' in line
+                            or b'response_routed ' in line):
                         self.consume(line.decode('utf-8', errors='replace'))
             except OSError:
                 continue

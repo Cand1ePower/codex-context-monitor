@@ -62,7 +62,7 @@ $selectedLanguage=Resolve-MonitorLanguage $(if ($Language) {$Language} else {$se
 $script:strings=(Get-Content -LiteralPath (Join-Path $PSScriptRoot 'locales.json') -Raw -Encoding UTF8 | ConvertFrom-Json).$selectedLanguage
 function L([string]$key) {return $script:strings.$key}
 foreach ($key in @('ContextWindow','CachedInput','NewInput','Output','Remaining','ModelUsage','ResponseSpeed','CacheHitRate')) {$ui[('Label'+$key)].Text=L $key}
-$ui.DragHandle.ToolTip=L 'Drag';$ui.SpeedLarge.ToolTip=L 'SpeedHelp';$ui.CacheLarge.ToolTip=L 'CacheHelp'
+$ui.DragHandle.ToolTip=L 'Drag';$ui.SpeedLarge.ToolTip=L 'SpeedHelp';$ui.SpeedSmall.ToolTip=L 'SpeedHelp';$ui.CacheLarge.ToolTip=L 'CacheHelp'
 $ui.EmptyModels.Text=L 'Waiting';$ui.PriceLabel.Text=L 'Estimate'
 # Window state, metrics, and lifecycle.
 $createdNew = $false
@@ -129,9 +129,11 @@ function Set-Usage($data) {
   $ui.UsageText.Text = if (-not $ready) {L 'Indexing'} elseif ($data.error) {if (-not $data.thread_id) {L 'NoChat'} else {L 'Waiting'}} elseif ($data.compacted) {L 'Compacted'} else {L 'Waiting'}
  }
  $cache = if ($null -ne $data.cache_percent -and $ready) {'{0:0.0}%' -f $data.cache_percent} else {'—'}
- $speed = if ($data.running -eq $true -and $null -ne $data.speed_tps -and $ready) {'≈ ' + ('{0:0.0}' -f $data.speed_tps) + ' t/s'} else {'--/s'}
+ $speed = if ($data.client_speed.sampled_count -gt 0 -and $null -ne $data.client_speed.speed_tps) {'≈ ' + ('{0:0.0}' -f $data.client_speed.speed_tps) + ' t/s'} else {'--/s'}
  $ui.CacheSmall.Text = (L 'CacheHitRate') + ' ' + $cache; $ui.CacheLarge.Text = $cache
  $ui.SpeedSmall.Text = $speed; $ui.SpeedLarge.Text = $speed
+ $speedHelp = (L 'SpeedHelp') + "`n`n" + ((L 'SpeedSamples') -f [int]$data.client_speed.running_count,[int]$data.client_speed.sampled_count)
+ $ui.SpeedSmall.ToolTip = $speedHelp; $ui.SpeedLarge.ToolTip = $speedHelp
  $ui.CachedValue.Text = Format-Tokens $data.usage.cached_input_tokens
  $ui.NewValue.Text = if ($null -ne $data.usage) {Format-Tokens ($data.usage.input_tokens-$data.usage.cached_input_tokens)} else {'—'}
  $ui.OutputValue.Text = Format-Tokens $data.usage.output_tokens
